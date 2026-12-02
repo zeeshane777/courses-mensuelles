@@ -105,6 +105,90 @@ function busy(btn, on, label) {
   else { btn.textContent = btn.dataset.label || btn.textContent; btn.disabled = false; }
 }
 
+// =====================================================================
+// Photos des dépenses (facultatives) — stockage Supabase privé « receipts »
+// =====================================================================
+
+const BUCKET = "receipts";
+const signedCache = new Map(); // chemin -> { url, exp }
+
+async function photoUrl(path) {
+  const hit = signedCache.get(path);
+  if (hit && hit.exp > Date.now()) return hit.url;
+  const { data, error } = await sb.storage.from(BUCKET).createSignedUrl(path, 3600);
+  if (error) throw error;
+  signedCache.set(path, { url: data.signedUrl, exp: Date.now() + 50 * 60 * 1000 });
+  return data.signedUrl;
+}
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Image illisible. Essaie une autre photo (JPEG ou PNG).")); };
+    img.src = url;
+  });
+}
+
+// Réduit la photo (1600 px max, JPEG) pour un envoi rapide et peu de stockage.
+async function compressImage(file) {
+  if (!file || !/^image\//.test(file.type || "image/")) throw new Error("Ce fichier n'est pas une image.");
+  let src;
+  try { src = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch { src = await loadImage(file); }
+  const w0 = src.width, h0 = src.height;
+  const scale = Math.min(1, 1600 / Math.max(w0, h0));
+  const w = Math.round(w0 * scale), h = Math.round(h0 * scale);
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(src, 0, 0, w, h);
+  if (src.close) src.close();
+  const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.8));
+  if (!blob) throw new Error("Impossible de préparer la photo.");
+  return blob;
+}
+
+async function uploadPhoto(blob) {
+  const path = `${S.hhId}/${crypto.randomUUID()}.jpg`;
+  const { error } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: "image/jpeg", upsert: false });
+  if (error) throw error;
+  return path;
+}
+
+function removePhotoFile(path) {
+  if (!path) return;
+  signedCache.delete(path);
+  sb.storage.from(BUCKET).remove([path]).catch(() => {});
+}
+
+// Visionneuse plein écran
+function closeViewer() { document.getElementById("viewer-root")?.remove(); }
+async function openViewer(path, caption = "") {
+  closeViewer();
+  const root = document.createElement("div");
+  root.id = "viewer-root";
+  root.innerHTML = `<div class="viewer" data-action="close-viewer" role="dialog" aria-modal="true" aria-label="Photo de la dépense">
+    <button class="viewer-x" data-action="close-viewer" aria-label="Fermer">✕</button>
+    <p class="viewer-load">Chargement de la photo…</p>
+    <img alt="Photo de la dépense" class="hidden">
+    ${caption ? `<div class="viewer-cap">${esc(caption)}</div>` : ""}
+  </div>`;
+  document.body.appendChild(root);
+  try {
+    const url = await photoUrl(path);
+    const img = root.querySelector("img");
+    img.onload = () => { img.classList.remove("hidden"); root.querySelector(".viewer-load")?.remove(); };
+    img.onerror = () => { const l = root.querySelector(".viewer-load"); if (l) l.textContent = "Photo introuvable."; };
+    img.src = url;
+  } catch (e) {
+    const l = root.querySelector(".viewer-load");
+    if (l) l.textContent = errMsg(e);
+  }
+}
+
 const ICONS = {
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>',
   cart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2.5 3h2.6l2.4 12h11.2l2-8.5H6.2"/></svg>',
@@ -246,7 +330,7 @@ async function refresh() {
         sb.from("members").select("user_id, display_name, joined_at").eq("household_id", hid).order("joined_at"),
         sb.from("households").select("id, name, invite_code, created_by, start_month").eq("id", hid).maybeSingle(),
         fetchAll("contributions", "id, user_id, amount, day, month, note, created_at"),
-        fetchAll("expenses", "id, user_id, amount, day, month, description, created_at"),
+        fetchAll("expenses", "id, user_id, amount, day, month, description, photo_path, created_at"),
       ]);
       if (hid !== S.hhId) return;
       if (mem.error) throw mem.error;
@@ -664,9 +748,11 @@ function contribRow(r) {
 
 function expenseRow(r) {
   const edit = isEditable(r);
-  return `<li class="row ${edit ? "tappable" : ""}" ${edit ? `data-action="edit" data-kind="expense" data-id="${r.id}"` : ""}>
+  const view = !edit && r.photo_path;
+  const attrs = edit ? `data-action="edit" data-kind="expense" data-id="${r.id}"` : view ? `data-action="photo" data-id="${r.id}"` : "";
+  return `<li class="row ${edit || view ? "tappable" : ""}" ${attrs}>
     ${avatar(r.user_id)}
-    <div class="main"><strong>${esc(r.description)}</strong>
+    <div class="main"><strong>${r.photo_path ? '<span class="photo-ico" aria-label="Avec photo">📷</span>' : ""}${esc(r.description)}</strong>
       <span>${esc(memberName(r.user_id))}${isMine(r) ? " (toi)" : ""} · ${esc(dayShort(r.day))}</span></div>
     <span class="amt num minus">${fmtSigned(-r.c)}</span>${edit ? '<span class="chev">›</span>' : ""}
   </li>`;
@@ -770,7 +856,7 @@ function viewSettings() {
   </section>
 
   <button class="btn danger" data-action="logout" style="margin-bottom:10px">Se déconnecter</button>
-  <p class="small muted" style="text-align:center">Courses du mois · v1.0</p>`;
+  <p class="small muted" style="text-align:center">Courses du mois · v1.1</p>`;
 }
 
 // Formulaire du profil (délégué)
@@ -802,6 +888,13 @@ function openEntrySheet(kind = "expense", entry = null) {
   const remainingNow = sums.get(cur)?.remaining ?? 0;
   const editing = !!entry;
   let k = kind;
+  // Photo : none | existing (déjà enregistrée) | new (choisie, pas encore envoyée)
+  const photo = { kind: editing && entry.photo_path ? "existing" : "none", blob: null, url: null };
+  const setPreview = () => {
+    const img = $sheet.querySelector(".photo-prev img");
+    if (img && photo.url) img.src = photo.url;
+  };
+  if (photo.kind === "existing") photoUrl(entry.photo_path).then((u) => { if (photo.kind === "existing") { photo.url = u; setPreview(); } }).catch(() => {});
 
   const draw = () => {
     const isExp = k === "expense";
@@ -825,6 +918,12 @@ function openEntrySheet(kind = "expense", entry = null) {
               <input type="text" name="text" maxlength="200" placeholder="ex. Courses Lidl, marché…" value="${esc(editing ? entry.description : "")}" required></label>`
             : `<label class="field"><span>Note <span class="muted">(facultatif)</span></span>
               <input type="text" name="text" maxlength="120" placeholder="ex. virement Lydia" value="${esc(editing ? entry.note || "" : "")}"></label>`}
+          ${isExp ? `<div class="field"><span class="field-lab">Photo <span class="muted">(facultatif)</span></span>
+              ${photo.kind === "none"
+                ? `<label class="photo-add"><input type="file" accept="image/*" data-photo-input class="visually-hidden">📷 Ajouter une photo <span class="muted small">(ticket, courses…)</span></label>`
+                : `<div class="photo-prev"><img alt="Photo de la dépense" ${photo.url ? `src="${esc(photo.url)}"` : ""}>
+                    <button type="button" class="photo-x" data-photo-remove aria-label="Retirer la photo">✕</button></div>`}
+            </div>` : ""}
           <label class="field"><span>Date</span>
             <input type="date" name="day" min="${cur}" max="${lastDay(cur)}" value="${editing ? entry.day : today}" required></label>
           <p class="error-text hidden" id="entry-err"></p>
@@ -844,6 +943,33 @@ function openEntrySheet(kind = "expense", entry = null) {
     const form = document.getElementById("entry-form");
     const $err = document.getElementById("entry-err");
     const showErr = (m) => { $err.textContent = m; $err.classList.remove("hidden"); };
+
+    // Redessine la feuille en gardant ce qui a déjà été saisi
+    const redraw = () => {
+      const vals = { amount: form.amount.value, text: form.text.value, day: form.day.value };
+      draw();
+      const f2 = document.getElementById("entry-form");
+      f2.amount.value = vals.amount; f2.text.value = vals.text; f2.day.value = vals.day;
+    };
+    const fileInput = form.querySelector("[data-photo-input]");
+    if (fileInput) fileInput.addEventListener("change", async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      try {
+        const blob = await compressImage(file);
+        if (photo.kind === "new" && photo.url) URL.revokeObjectURL(photo.url);
+        Object.assign(photo, { kind: "new", blob, url: URL.createObjectURL(blob) });
+        redraw();
+      } catch (e) { showErr(errMsg(e)); }
+    });
+    const prevImg = form.querySelector(".photo-prev img");
+    if (prevImg && photo.kind === "existing") prevImg.addEventListener("click", () => openViewer(entry.photo_path, entry.description));
+    const rmBtn = form.querySelector("[data-photo-remove]");
+    if (rmBtn) rmBtn.addEventListener("click", () => {
+      if (photo.kind === "new" && photo.url) URL.revokeObjectURL(photo.url);
+      Object.assign(photo, { kind: "none", blob: null, url: null });
+      redraw();
+    });
     setTimeout(() => { if (!editing) form.amount.focus(); }, 280);
 
     form.addEventListener("submit", async (ev) => {
@@ -863,12 +989,29 @@ function openEntrySheet(kind = "expense", entry = null) {
       const tbl = isExp ? "expenses" : "contributions";
       const payload = isExp ? { amount, day, description: text } : { amount, day, note: text || null };
       const btn = form.querySelector("button[type=submit]");
-      busy(btn, true);
+      const oldPath = editing && isExp ? entry.photo_path || null : null;
+      let newPath = null;
+      if (isExp && photo.kind === "new") {
+        busy(btn, true, "Envoi de la photo…");
+        try { newPath = await uploadPhoto(photo.blob); }
+        catch (e) { busy(btn, false); return showErr("La photo n'a pas pu être envoyée : " + errMsg(e)); }
+        payload.photo_path = newPath;
+        btn.textContent = "Patiente…";
+      } else {
+        busy(btn, true);
+        if (isExp && photo.kind === "none" && oldPath) payload.photo_path = null;
+      }
       const q = editing
         ? sb.from(tbl).update(payload).eq("id", entry.id).select("id")
         : sb.from(tbl).insert({ ...payload, household_id: S.hhId, user_id: S.user.id }).select("id");
       const { data, error } = await q;
-      if (error || (editing && !data?.length)) { busy(btn, false); return showErr(error ? errMsg(error) : "Modification impossible."); }
+      if (error || (editing && !data?.length)) {
+        removePhotoFile(newPath);
+        busy(btn, false);
+        return showErr(error ? errMsg(error) : "Modification impossible.");
+      }
+      if (oldPath && "photo_path" in payload && payload.photo_path !== oldPath) removePhotoFile(oldPath);
+      if (photo.kind === "new" && photo.url) URL.revokeObjectURL(photo.url);
       closeSheet();
       S.month = cur;
       toast(editing ? "Modification enregistrée ✅" : isExp ? "Dépense ajoutée ✅" : "Contribution ajoutée ✅");
@@ -884,6 +1027,7 @@ function openEntrySheet(kind = "expense", entry = null) {
       busy(del, true);
       const { data, error } = await sb.from(table()).delete().eq("id", entry.id).select("id");
       if (error || !data?.length) { busy(del, false); return showErr(error ? errMsg(error) : "Suppression impossible."); }
+      if (isExp) removePhotoFile(entry.photo_path);
       closeSheet();
       toast("Supprimé 🗑️");
       await refresh();
@@ -914,6 +1058,11 @@ const actions = {
     if (entry && isEditable(entry)) openEntrySheet(el.dataset.kind, entry);
   },
   "close-sheet": () => closeSheet(),
+  "photo": (el) => {
+    const r = S.expenses.find((x) => x.id === el.dataset.id);
+    if (r?.photo_path) openViewer(r.photo_path, `${r.description} · ${fmt(r.c)} · ${memberName(r.user_id)}, ${dayShort(r.day)}`);
+  },
+  "close-viewer": () => closeViewer(),
   "copy-invite": async () => {
     const url = inviteUrl(household().invite_code);
     try { await navigator.clipboard.writeText(url); toast("Lien copié 📋 Envoie-le à tes colocs."); }
@@ -951,6 +1100,10 @@ document.addEventListener("click", (ev) => {
   const fn = actions[el.dataset.action];
   if (fn) { ev.preventDefault(); fn(el); }
 });
-document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && $sheet.innerHTML) closeSheet(); });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  if (document.getElementById("viewer-root")) closeViewer();
+  else if ($sheet.innerHTML) closeSheet();
+});
 
 boot().catch((e) => renderFatal(errMsg(e)));

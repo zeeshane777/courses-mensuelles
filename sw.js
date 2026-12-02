@@ -3,7 +3,7 @@
 // cache en secours ; cache d'abord pour la bibliothèque Supabase (CDN).
 // Les appels à la base de données ne sont jamais mis en cache.
 
-const VERSION = "v1";
+const VERSION = "v2";
 const SHELL = "shell-" + VERSION;
 const CDN = "cdn-" + VERSION;
 const FILES = ["/", "/index.html", "/styles.css", "/app.js", "/config.js", "/manifest.webmanifest",
