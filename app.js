@@ -21,6 +21,7 @@ const S = {
   expenses: [],
   month: null,
   tab: "mois",
+  v2: false,           // true une fois supabase/mise-a-jour-photos.sql exécuté
   screen: "loading",   // loading | auth | onboarding | join | app | recovery | config
   channel: null,
   online: navigator.onLine,
@@ -246,7 +247,7 @@ async function refresh() {
         sb.from("members").select("user_id, display_name, joined_at").eq("household_id", hid).order("joined_at"),
         sb.from("households").select("id, name, invite_code, created_by, start_month").eq("id", hid).maybeSingle(),
         fetchAll("contributions", "id, user_id, amount, day, month, note, created_at"),
-        fetchAll("expenses", "id, user_id, amount, day, month, description, created_at"),
+        fetchExpenses(),
       ]);
       if (hid !== S.hhId) return;
       if (mem.error) throw mem.error;
@@ -274,6 +275,21 @@ async function refresh() {
 }
 
 let refreshTimer = null;
+// Tant que la mise à jour SQL n'est pas lancée, la colonne photo_path n'existe pas :
+// l'appli continue alors de fonctionner comme avant.
+async function fetchExpenses() {
+  const cols = "id, user_id, amount, day, month, description, created_at";
+  try {
+    const rows = await fetchAll("expenses", cols + ", photo_path");
+    S.v2 = true;
+    return rows;
+  } catch (e) {
+    if (e.code !== "42703") throw e;
+    S.v2 = false;
+    return fetchAll("expenses", cols);
+  }
+}
+
 function scheduleRefresh(delay = 250) {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(refresh, delay);
@@ -342,7 +358,8 @@ function summaries() {
 
 const memberName = (uid) => S.members.find((m) => m.user_id === uid)?.display_name || "Ancien membre";
 const isMine = (r) => r.user_id === S.user?.id;
-const isEditable = (r) => isMine(r) && r.month === currentMonth();
+const isExpense = (r) => "description" in r;
+const isEditable = (r) => r.month === currentMonth() && (isMine(r) || (S.v2 && isExpense(r)));
 const byRecent = (a, b) => (b.day.localeCompare(a.day)) || (b.created_at.localeCompare(a.created_at));
 
 // =====================================================================
@@ -668,6 +685,7 @@ function expenseRow(r) {
     ${avatar(r.user_id)}
     <div class="main"><strong>${esc(r.description)}</strong>
       <span>${esc(memberName(r.user_id))}${isMine(r) ? " (toi)" : ""} · ${esc(dayShort(r.day))}</span></div>
+    ${r.photo_path ? `<button type="button" class="photo-btn" data-action="photo" data-id="${r.id}" aria-label="Voir la photo">📷</button>` : ""}
     <span class="amt num minus">${fmtSigned(-r.c)}</span>${edit ? '<span class="chev">›</span>' : ""}
   </li>`;
 }
@@ -695,7 +713,7 @@ function viewExpenses() {
     <section class="card" style="padding:4px 16px"><ul class="list">${g.rows.map(expenseRow).join("")}</ul></section>`).join("")
     : `<section class="card"><div class="empty"><span class="ico">🧾</span>Aucune dépense ${isCurrent ? "ce mois-ci pour l'instant" : "ce mois-là"}.</div>
       ${isCurrent ? `<button class="btn" data-action="add" data-kind="expense">Ajouter une dépense</button>` : ""}</section>`}
-  ${isCurrent && rows.length ? `<p class="small muted" style="text-align:center">Touche une de tes dépenses pour la modifier ou la supprimer.</p>` : ""}`;
+  ${isCurrent && rows.length ? `<p class="small muted" style="text-align:center">${S.v2 ? "Touche une dépense pour la corriger." : "Touche une de tes dépenses pour la modifier ou la supprimer."}</p>` : ""}`;
 }
 
 function viewHistory() {
@@ -770,7 +788,7 @@ function viewSettings() {
   </section>
 
   <button class="btn danger" data-action="logout" style="margin-bottom:10px">Se déconnecter</button>
-  <p class="small muted" style="text-align:center">Courses du mois · v1.0</p>`;
+  <p class="small muted" style="text-align:center">Courses du mois · v1.1</p>`;
 }
 
 // Formulaire du profil (délégué)
@@ -790,6 +808,58 @@ $app.addEventListener("submit", async (ev) => {
 });
 
 // =====================================================================
+// Photos des dépenses (facultatives)
+// =====================================================================
+
+const BUCKET = "receipts";
+
+// Réduit la photo (1600 px max, JPEG) pour économiser le forfait et le stockage.
+async function shrink(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode().catch(() => { throw new Error("Image illisible, choisis une autre photo."); });
+    const r = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * r);
+    canvas.height = Math.round(img.naturalHeight * r);
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((ok) => canvas.toBlob(ok, "image/jpeg", 0.8));
+    if (!blob) throw new Error("Image illisible, choisis une autre photo.");
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function uploadPhoto(file) {
+  const path = `${S.hhId}/${crypto.randomUUID()}.jpg`;
+  const { error } = await sb.storage.from(BUCKET).upload(path, await shrink(file), { contentType: "image/jpeg" });
+  if (error) throw error;
+  return path;
+}
+
+function removePhoto(path) {
+  if (path) sb.storage.from(BUCKET).remove([path]).catch(() => {});
+}
+
+const $viewer = document.createElement("div");
+$viewer.id = "viewer";
+$viewer.className = "hidden";
+$viewer.addEventListener("click", () => { $viewer.className = "hidden"; $viewer.innerHTML = ""; });
+document.body.appendChild($viewer);
+
+async function showPhoto(id) {
+  const r = S.expenses.find((x) => x.id === id);
+  if (!r?.photo_path) return;
+  const { data, error } = await sb.storage.from(BUCKET).createSignedUrl(r.photo_path, 300);
+  if (error) return toast(errMsg(error), true);
+  $viewer.innerHTML = `<img src="${esc(data.signedUrl)}" alt="Photo de la dépense"><span>Toucher pour fermer</span>`;
+  $viewer.className = "";
+}
+
+// =====================================================================
 // Feuille d'ajout / modification
 // =====================================================================
 
@@ -802,6 +872,8 @@ function openEntrySheet(kind = "expense", entry = null) {
   const remainingNow = sums.get(cur)?.remaining ?? 0;
   const editing = !!entry;
   let k = kind;
+  let photoFile = null;    // nouvelle photo choisie
+  let photoRemoved = false;
 
   const draw = () => {
     const isExp = k === "expense";
@@ -825,11 +897,19 @@ function openEntrySheet(kind = "expense", entry = null) {
               <input type="text" name="text" maxlength="200" placeholder="ex. Courses Lidl, marché…" value="${esc(editing ? entry.description : "")}" required></label>`
             : `<label class="field"><span>Note <span class="muted">(facultatif)</span></span>
               <input type="text" name="text" maxlength="120" placeholder="ex. virement Lydia" value="${esc(editing ? entry.note || "" : "")}"></label>`}
+          ${isExp && S.v2 ? `<div class="field"><span>Photo <span class="muted">(facultatif)</span></span>
+              <input type="file" name="photo" accept="image/*" class="hidden">
+              <div class="btn-row">
+                <button type="button" class="btn secondary small" data-pick>${editing && entry.photo_path ? "Changer la photo" : "📷 Ajouter une photo"}</button>
+                ${editing && entry.photo_path ? `<button type="button" class="btn ghost small" data-action="photo" data-id="${entry.id}">Voir</button>
+                <button type="button" class="btn ghost small" data-unphoto>Retirer</button>` : ""}
+              </div>
+              <p class="small muted" data-photo-info></p></div>` : ""}
           <label class="field"><span>Date</span>
             <input type="date" name="day" min="${cur}" max="${lastDay(cur)}" value="${editing ? entry.day : today}" required></label>
           <p class="error-text hidden" id="entry-err"></p>
           <button class="btn ${isExp ? "minus" : ""}" type="submit">${editing ? "Enregistrer" : isExp ? "Ajouter la dépense" : "Ajouter ma contribution"}</button>
-          ${editing ? `<button class="btn danger" type="button" data-del style="margin-top:10px">Supprimer</button>` : ""}
+          ${editing && isMine(entry) ? `<button class="btn danger" type="button" data-del style="margin-top:10px">Supprimer</button>` : ""}
           <button class="btn ghost" type="button" data-action="close-sheet" style="margin-top:4px">Annuler</button>
         </form>
       </div>`;
@@ -842,6 +922,20 @@ function openEntrySheet(kind = "expense", entry = null) {
     }));
 
     const form = document.getElementById("entry-form");
+    const pick = form.querySelector("[data-pick]");
+    if (pick) {
+      const info = form.querySelector("[data-photo-info]");
+      pick.addEventListener("click", () => form.photo.click());
+      form.photo.addEventListener("change", () => {
+        photoFile = form.photo.files[0] || null;
+        photoRemoved = false;
+        info.textContent = photoFile ? "Nouvelle photo choisie ✅" : "";
+      });
+      form.querySelector("[data-unphoto]")?.addEventListener("click", () => {
+        photoFile = null; form.photo.value = ""; photoRemoved = true;
+        info.textContent = "La photo sera retirée à l'enregistrement.";
+      });
+    }
     const $err = document.getElementById("entry-err");
     const showErr = (m) => { $err.textContent = m; $err.classList.remove("hidden"); };
     setTimeout(() => { if (!editing) form.amount.focus(); }, 280);
@@ -864,11 +958,21 @@ function openEntrySheet(kind = "expense", entry = null) {
       const payload = isExp ? { amount, day, description: text } : { amount, day, note: text || null };
       const btn = form.querySelector("button[type=submit]");
       busy(btn, true);
+      let uploaded = null;
+      const oldPhoto = editing && isExp ? entry.photo_path : null;
+      if (isExp && S.v2) {
+        if (photoFile) {
+          try { uploaded = await uploadPhoto(photoFile); }
+          catch (e) { busy(btn, false); return showErr("Photo non envoyée : " + errMsg(e)); }
+          payload.photo_path = uploaded;
+        } else if (photoRemoved) payload.photo_path = null;
+      }
       const q = editing
         ? sb.from(tbl).update(payload).eq("id", entry.id).select("id")
         : sb.from(tbl).insert({ ...payload, household_id: S.hhId, user_id: S.user.id }).select("id");
       const { data, error } = await q;
-      if (error || (editing && !data?.length)) { busy(btn, false); return showErr(error ? errMsg(error) : "Modification impossible."); }
+      if (error || (editing && !data?.length)) { removePhoto(uploaded); busy(btn, false); return showErr(error ? errMsg(error) : "Modification impossible."); }
+      if (oldPhoto && "photo_path" in payload) removePhoto(oldPhoto);
       closeSheet();
       S.month = cur;
       toast(editing ? "Modification enregistrée ✅" : isExp ? "Dépense ajoutée ✅" : "Contribution ajoutée ✅");
@@ -884,6 +988,7 @@ function openEntrySheet(kind = "expense", entry = null) {
       busy(del, true);
       const { data, error } = await sb.from(table()).delete().eq("id", entry.id).select("id");
       if (error || !data?.length) { busy(del, false); return showErr(error ? errMsg(error) : "Suppression impossible."); }
+      if (isExp) removePhoto(entry.photo_path);
       closeSheet();
       toast("Supprimé 🗑️");
       await refresh();
@@ -914,6 +1019,7 @@ const actions = {
     if (entry && isEditable(entry)) openEntrySheet(el.dataset.kind, entry);
   },
   "close-sheet": () => closeSheet(),
+  "photo": (el) => showPhoto(el.dataset.id),
   "copy-invite": async () => {
     const url = inviteUrl(household().invite_code);
     try { await navigator.clipboard.writeText(url); toast("Lien copié 📋 Envoie-le à tes colocs."); }

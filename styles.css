@@ -200,3 +200,9 @@ details.help summary { font-weight: 650; padding: 8px 0; cursor: pointer; }
 @media (min-width: 700px) {
   .hero .big { font-size: 52px; }
 }
+
+/* Photos des dépenses */
+.photo-btn { background: var(--green-soft); border: 0; border-radius: 10px; width: 36px; height: 36px; flex: none; cursor: pointer; }
+#viewer { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.92); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; color: #fff; }
+#viewer.hidden { display: none; }
+#viewer img { max-width: 100%; max-height: 85vh; border-radius: 12px; }

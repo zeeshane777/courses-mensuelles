@@ -9,7 +9,9 @@ Application web installable (PWA) pour gérer la cagnotte des courses du mois d'
 - Le reste est reporté automatiquement sur le mois suivant.
 - Une dépense qui dépasse le montant restant est refusée.
 - Les mois terminés sont verrouillés (lecture seule).
-- Chacun peut modifier ou supprimer ses propres saisies du mois en cours.
+- Tout colocataire peut corriger une dépense du mois en cours ; seul son auteur peut la supprimer.
+- Chacun modifie ou supprime ses propres contributions.
+- Photo facultative sur chaque dépense (script `supabase/mise-a-jour-photos.sql`).
 - Synchronisation en temps réel entre colocataires.
 
 ## Technique
